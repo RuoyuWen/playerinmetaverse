@@ -50,7 +50,7 @@ const FIRE_BALANCE=[
  {damage:19,splash:.3,burn:9}
 ];
 const RECRUIT_COST=60,MAX_SOLDIERS=50;
-const MAX_STORY_SLIDES=20,MAX_STORY_MEDIA=3000000;
+const MAX_STORY_SLIDES=20, MB=1024*1024, MAX_STORY_FILE=20*MB, MAX_STORY_MEDIA=50*MB, MAX_PROJECT_IMPORT=80*MB;
 const STORY_IMAGE=/^data:image\/(?:png|jpeg|webp);base64,[A-Za-z0-9+/]+={0,2}$/;
 const STORY_MUSIC=/^data:audio\/(?:mpeg|wav|ogg|mp4);base64,[A-Za-z0-9+/]+={0,2}$/;
 const newStorySlide=()=>({title:'',text:'',image:null});
@@ -125,12 +125,20 @@ function migrateProject(project){
  }
  return p;
 }
+function decodedMediaSize(value){
+ if(!value)return 0;
+ const length=value.length-value.indexOf(',')-1;
+ return length/4*3-(value.endsWith('==')?2:value.endsWith('=')?1:0);
+}
 function storyMediaSize(story){
- return (story.music?.length||0)+story.slides.reduce((size,slide)=>size+(slide.image?.length||0),0);
+ return decodedMediaSize(story.music)+story.slides.reduce((size,slide)=>size+decodedMediaSize(slide.image),0);
+}
+function storyMediaFits(story,previous,next){
+ return storyMediaSize(story)-decodedMediaSize(previous)+decodedMediaSize(next)<=MAX_STORY_MEDIA;
 }
 function validateStory(story){
  if(story===undefined)return;
- const media=(value,pattern)=>value===null||typeof value==='string'&&value.length<=MAX_STORY_MEDIA&&pattern.test(value);
+ const media=(value,pattern)=>value===null||typeof value==='string'&&(value.length-value.indexOf(',')-1)%4===0&&decodedMediaSize(value)<=MAX_STORY_FILE&&pattern.test(value);
  if(!story||!Array.isArray(story.slides)||story.slides.length>MAX_STORY_SLIDES||!media(story.music,STORY_MUSIC))throw Error('序幕数据无效');
  for(const slide of story.slides){
   if(!slide||typeof slide.title!=='string'||slide.title.length>80||typeof slide.text!=='string'||slide.text.length>1600||!media(slide.image,STORY_IMAGE))throw Error('序幕数据无效');
@@ -166,9 +174,14 @@ const EN={
  '无配图':'No image','无音乐':'No music','上一页':'Previous','下一页':'Next','进入游戏':'Enter game',
  '关闭预览':'Close preview','跳过序幕':'Skip intro','音乐：开':'Music: on','音乐：关':'Music: off',
  '音乐无法播放':'Music could not play','序幕数据无效':'Invalid intro data','无法读取序幕媒体':'Could not read intro media',
- '序幕媒体总大小超出限制':'Intro media is too large. Use smaller images or a shorter music clip.',
+ '序幕媒体总大小超出限制':'Opening story media exceeds 50 MB. Remove an asset or use a smaller file.',
+ '序幕图片不能超过 20 MB':'Opening story images cannot exceed 20 MB each.',
+ '序幕音乐不能超过 20 MB':'Opening story music cannot exceed 20 MB.',
+ '项目文件不能超过 80 MB':'Project files cannot exceed 80 MB.',
+ '序幕素材已用':'Opening story media used',
+ '大量素材请用「导出」保存备份；浏览器本地保存空间有限。':'Export a backup when using large assets; browser local storage is limited.',
  '试玩前按顺序展示有内容的场景。可以只放文字，也可以添加图片和一首贯穿序幕的音乐。':'Filled slides play in order before the game. Use text alone or add images and one music track for the whole intro.',
- '图片支持 PNG、JPG、WebP；音乐支持 MP3、WAV、OGG、M4A。建议使用短音乐和小图。':'Use PNG, JPEG or WebP images and MP3, WAV, OGG or M4A audio. Use small images and a short clip.',
+ '图片支持 PNG、JPG、WebP；音乐支持 MP3、WAV、OGG、M4A。单个文件限 20 MB。':'PNG, JPEG or WebP images; MP3, WAV, OGG or M4A audio. Up to 20 MB per file.',
  '招募士兵':'Recruit soldier','招募费用':'Recruit cost','当前士兵':'Soldiers',
  '请选择兵营':'Select a barracks','已达到士兵上限':'Soldier limit reached','已招募士兵':'Soldier recruited',
  '兵营每隔指定波次补充士兵。存活的士兵会留在战场上，也可以用金币招募额外士兵。':'Barracks top up the squad at the configured wave interval. Survivors stay on the field, and you can recruit extra soldiers with gold.',
@@ -583,7 +596,9 @@ function exportProject(){try{validateProject(project);const blob=new Blob([JSON.
    <div class="inspector-section"><h3>${t('序幕音乐')}</h3>
     <p class="tiny-note">${t(music?'已添加音乐':'无音乐')}</p>
     <div class="story-buttons">${btn('storyMusic','选择音乐','upload','small')}${music?btn('storyRemoveMusic','移除音乐','','small'):''}</div>
-    <p class="tiny-note">${t('图片支持 PNG、JPG、WebP；音乐支持 MP3、WAV、OGG、M4A。建议使用短音乐和小图。')}</p>
+    <p class="tiny-note">${t('图片支持 PNG、JPG、WebP；音乐支持 MP3、WAV、OGG、M4A。单个文件限 20 MB。')}</p>
+    <p class="tiny-note" data-story-usage>${t('序幕素材已用')}：${(storyMediaSize(project.story)/MB).toFixed(2)} / 50 MB</p>
+    <p class="tiny-note">${t('大量素材请用「导出」保存备份；浏览器本地保存空间有限。')}</p>
    </div>`;
  }
  function storySlides(story){
@@ -627,6 +642,23 @@ function exportProject(){try{validateProject(project);const blob=new Blob([JSON.
    reader.readAsDataURL(file);
   });
  }
+ async function prepareStoryImage(file){
+  if(!['image/png','image/jpeg','image/webp'].includes(file.type))throw Error('无法读取序幕媒体');
+  const url=URL.createObjectURL(file);
+  try{
+   const img=new Image();
+   await new Promise((resolve,reject)=>{img.onload=resolve;img.onerror=reject;img.src=url;});
+   if(!img.naturalWidth||!img.naturalHeight)throw Error('无法读取序幕媒体');
+   const scale=Math.min(1,1920/Math.max(img.naturalWidth,img.naturalHeight));
+   if(scale===1&&file.size<=MB)return fileData(file);
+   const canvas=document.createElement('canvas');
+   canvas.width=Math.max(1,Math.round(img.naturalWidth*scale));
+   canvas.height=Math.max(1,Math.round(img.naturalHeight*scale));
+   canvas.getContext('2d').drawImage(img,0,0,canvas.width,canvas.height);
+   const reduced=await new Promise(resolve=>canvas.toBlob(resolve,'image/webp',0.88));
+   return fileData(reduced&&['image/png','image/jpeg','image/webp'].includes(reduced.type)&&reduced.size<file.size?reduced:file);
+  }finally{URL.revokeObjectURL(url);}
+ }
  function chooseStoryMedia(story,target,key){
   if(!target)return;
   const input=document.createElement('input');
@@ -636,13 +668,13 @@ function exportProject(){try{validateProject(project);const blob=new Blob([JSON.
   input.addEventListener('change',async()=>{
    const file=input.files[0];
    if(!file)return;
-   if(file.size>MAX_STORY_MEDIA*3/4){toast('序幕媒体总大小超出限制');return;}
+   if(file.size>MAX_STORY_FILE){toast(isImage?'序幕图片不能超过 20 MB':'序幕音乐不能超过 20 MB');return;}
    try{
-    let data=await fileData(file);
+    let data=await (isImage?prepareStoryImage(file):fileData(file));
     if(!isImage)data=data.replace(/^data:audio\/(?:x-wav|wave);/,'data:audio/wav;').replace(/^data:audio\/x-m4a;/,'data:audio/mp4;');
     if(!pattern.test(data))throw Error('无法读取序幕媒体');
     if(game||project.story!==story||isImage&&!story.slides.includes(target))return;
-    if(storyMediaSize(story)-(target[key]?.length||0)+data.length>MAX_STORY_MEDIA){toast('序幕媒体总大小超出限制');return;}
+    if(!storyMediaFits(story,target[key],data)){toast('序幕媒体总大小超出限制');return;}
     edit(()=>target[key]=data);
     render();
    }catch{toast('无法读取序幕媒体');}
@@ -779,7 +811,7 @@ function place(x,y){
  else if(tool==='erase'){const rocks=project.map.obstacles.filter(q=>q[0]!==x||q[1]!==y);if(rocks.length!==project.map.obstacles.length){edit(()=>project.map.obstacles=rocks);renderer.needsBuild=true;draw();}}
 }
 function wireCanvas(){const canvas=$('#mapCanvas');canvas.addEventListener('pointermove',e=>{hover=mapPoint(e);$('#coords').textContent=`${hover[0]+1}, ${hover[1]+1}`;if(dragging&&!game&&['rock','erase'].includes(tool)&&hover.join(',')!==lastPaint){lastPaint=hover.join(',');place(...hover);}});canvas.addEventListener('pointerleave',()=>{hover=null;dragging=false;});canvas.addEventListener('pointerdown',e=>{if(e.button!==0)return;e.preventDefault();hover=mapPoint(e);dragging=true;lastPaint=hover.join(',');place(...hover);});canvas.addEventListener('pointerup',()=>{dragging=false;if(!game&&['rock','erase'].includes(tool))render();});}
-$('#importFile').addEventListener('change',async e=>{const file=e.target.files[0];e.target.value='';if(!file)return;if(file.size>16000000){toast('请选择有效的 JSON 项目文件');return;}let p;try{p=migrateProject(JSON.parse(await file.text()));validateProject(p);}catch(error){toast(error instanceof SyntaxError?'请选择有效的 JSON 项目文件':error.message);return;}ask('导入会替换当前项目。',()=>{edit(()=>project=p);game=null;currentWave=0;currentStorySlide=0;selectedUnit=project.towers[0].id;selectedPlaced=null;buildType=null;render();toast('项目已导入');});});
+$('#importFile').addEventListener('change',async e=>{const file=e.target.files[0];e.target.value='';if(!file)return;if(file.size>MAX_PROJECT_IMPORT){toast('项目文件不能超过 80 MB');return;}let p;try{p=migrateProject(JSON.parse(await file.text()));validateProject(p);}catch(error){toast(error instanceof SyntaxError?'请选择有效的 JSON 项目文件':error.message);return;}ask('导入会替换当前项目。',()=>{edit(()=>project=p);game=null;currentWave=0;currentStorySlide=0;selectedUnit=project.towers[0].id;selectedPlaced=null;buildType=null;render();toast('项目已导入');});});
 $('#bgFile').addEventListener('change',async e=>{const file=e.target.files[0];e.target.value='';if(!file)return;if(file.size>5*1024*1024){toast('图片过大，请选择 5 MB 以内的图片');return;}if(!['image/png','image/jpeg','image/webp'].includes(file.type)){toast('背景图片无效');return;}try{const data=await new Promise((res,rej)=>{const reader=new FileReader();reader.onload=()=>res(reader.result);reader.onerror=rej;reader.readAsDataURL(file);});const img=new Image();await new Promise((res,rej)=>{img.onload=res;img.onerror=rej;img.src=data;});edit(()=>project.background=data);render();toast('背景已更新');}catch{toast('无法读取图片');}});
 document.addEventListener('keydown',e=>{if(storyRun){if(e.key==='Escape'){e.preventDefault();closeStory();}return;}if(e.key==='Escape'){if(modal)closeModal();else{buildType=null;selectedPlaced=null;tool='select';render();}return;}if(e.ctrlKey&&e.key.toLowerCase()==='s'){e.preventDefault();save();return;}if(['INPUT','SELECT','TEXTAREA'].includes(e.target.tagName)||modal)return;if((e.ctrlKey||e.metaKey)&&e.key.toLowerCase()==='z'){e.preventDefault();action(e.shiftKey?'redo':'undo');return;}if(e.code==='Space'&&game){e.preventDefault();action('pause');return;}if(game&&/^[1-4]$/.test(e.key)){const u=project.towers[Number(e.key)-1];buildType=u.id;selectedUnit=u.id;selectedPlaced=null;render();return;}if(!game&&section!=='story'){const k={v:'select',p:'path',b:'rock',e:'erase'}[e.key.toLowerCase()];if(k){tool=k;buildType=null;render();}}});
 window.addEventListener('beforeunload',e=>{if(dirty){e.preventDefault();e.returnValue='';}});
