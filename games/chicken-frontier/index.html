@@ -55,10 +55,11 @@ const STORY_IMAGE=/^data:image\/(?:png|jpeg|webp);base64,[A-Za-z0-9+/]+={0,2}$/;
 const STORY_MUSIC=/^data:audio\/(?:mpeg|wav|ogg|mp4);base64,[A-Za-z0-9+/]+={0,2}$/;
 const newStorySlide=()=>({title:'',text:'',image:null});
 const newStory=()=>({slides:[],music:null});
+const newGameMusic=()=>({audio:null,volume:.25});
 const route=(id,name,nameEn,description,descriptionEn,tiers)=>({id,name,nameEn,description,descriptionEn,tiers});
 function createProject(){return {
  version:1,layoutVersion:2,balanceVersion:1,title:'苔石牧场',titleEn:'Mosswood meadows',background:null,
- story:newStory(),
+ story:newStory(),gameMusic:newGameMusic(),
  settings:{gold:650,lives:20,sellRatio:.7,waveBonus:60,autoWave:false,waveDelay:15},
  map:{path:[],obstacles:[],towers:[]},
  enemies:[
@@ -95,6 +96,7 @@ function expandPath(points){const out=[];for(let i=0;i<points.length;i++){let [x
 function migrateProject(project){
  const p=clone(project);
  if(p?.version===1&&p.story===undefined)p.story=newStory();
+ if(p?.version===1&&p.gameMusic===undefined)p.gameMusic=newGameMusic();
  const legacyPath=[[0,5],[5,5],[5,10],[11,10],[11,3],[18,3],[18,8],[23,8]];
  const legacyObstacles=[[3,2],[4,2],[3,3],[15,10],[16,10],[20,11],[21,11]];
  if(p?.version===1&&p.map){
@@ -136,6 +138,18 @@ function storyMediaSize(story){
 function storyMediaFits(story,previous,next){
  return storyMediaSize(story)-decodedMediaSize(previous)+decodedMediaSize(next)<=MAX_STORY_MEDIA;
 }
+function projectMediaSize(p){
+ return (p.story?storyMediaSize(p.story):0)+decodedMediaSize(p.gameMusic?.audio);
+}
+function projectMediaFits(p,previous,next){
+ return projectMediaSize(p)-decodedMediaSize(previous)+decodedMediaSize(next)<=MAX_STORY_MEDIA;
+}
+function validateGameMusic(config){
+ if(config===undefined)return;
+ if(!config||typeof config!=='object'||!Number.isFinite(config.volume)||config.volume<0||config.volume>1)throw Error('游戏背景音乐设置无效');
+ const audio=config.audio;
+ if(audio!==null&&(typeof audio!=='string'||(audio.length-audio.indexOf(',')-1)%4!==0||decodedMediaSize(audio)>MAX_STORY_FILE||!STORY_MUSIC.test(audio)))throw Error('游戏背景音乐设置无效');
+}
 function validateStory(story){
  if(story===undefined)return;
  const media=(value,pattern)=>value===null||typeof value==='string'&&(value.length-value.indexOf(',')-1)%4===0&&decodedMediaSize(value)<=MAX_STORY_FILE&&pattern.test(value);
@@ -148,6 +162,8 @@ function validateStory(story){
 function validateProject(p){
  if(!p||p.version!==1)throw Error('文件版本不受支持');
  validateStory(p.story);
+ validateGameMusic(p.gameMusic);
+ if(projectMediaSize(p)>MAX_STORY_MEDIA)throw Error('序幕和游戏素材合计不能超过 50 MB');
  if(typeof p.title!=='string'||typeof p.titleEn!=='string')throw Error('项目名称不完整');
  const num=(v,min,max)=>typeof v==='number'&&Number.isFinite(v)&&v>=min&&v<=max;
  const point=q=>Array.isArray(q)&&q.length===2&&num(q[0],0,COLS-1)&&num(q[1],0,ROWS-1)&&q.every(Number.isInteger);
@@ -167,6 +183,15 @@ function validateProject(p){
 }
 
 const EN={
+ '游戏背景音乐':'Game background music','选择游戏音乐':'Choose game music','移除游戏音乐':'Remove game music',
+ '使用开场音乐':'Use intro music','背景音乐音量':'Music volume','背景音乐：开':'Music: on','背景音乐：关':'Music: off',
+ '播放背景音乐':'Play background music','重试背景音乐':'Retry background music',
+ '游戏背景音乐设置无效':'Invalid game music settings','游戏音乐不能超过 20 MB':'Game music must be 20 MB or smaller.',
+ '无法读取背景音乐，请使用 MP3、WAV、OGG 或 M4A':'Could not read background music. Use MP3, WAV, OGG or M4A.',
+ '游戏音乐已更新':'Game music updated','序幕和游戏素材合计不能超过 50 MB':'Intro and game media must total 50 MB or less.',
+ '序幕与游戏素材已用':'Intro and game media used',
+ '进入游戏后循环播放，波次之间也会继续。暂停或离开游戏时停止播放，继续游戏时恢复。':'Loops during play, including between waves. Pauses when the game is paused or left, and resumes with the game.',
+ '支持 MP3、WAV、OGG、M4A，单个文件最大 20 MB。与序幕素材共用 50 MB 总额度。':'Use MP3, WAV, OGG or M4A, up to 20 MB per file. Intro and game media share a 50 MB total limit.',
  '故事':'Story','开场故事':'Opening story','场景':'Slide','场景标题':'Slide title','故事正文':'Story text',
  '添加场景':'Add slide','删除场景':'Remove slide','场景上移':'Move slide earlier','场景下移':'Move slide later',
  '预览序幕':'Preview intro','序幕配图':'Slide image','选择图片':'Choose image','移除图片':'Remove image',
@@ -457,6 +482,49 @@ class CombatAudio {
  }
 }
 
+class BackgroundMusic {
+ constructor({makeAudio=source=>new Audio(source)}={}){
+  this.makeAudio=makeAudio;this.audio=null;this.enabled=true;this.volume=.25;this.suspended=true;
+  this.blocked=false;this.failed=false;this.token=0;this.onchange=()=>{};
+ }
+ start(config){
+  this.stop();
+  this.volume=config?.volume??.25;
+  if(!config?.audio)return;
+  const audio=this.makeAudio(config.audio);
+  audio.loop=true;audio.volume=this.volume;audio.preload='none';
+  audio.onerror=()=>{if(this.audio===audio){this.failed=true;this.onchange();}};
+  this.audio=audio;this.onchange();
+ }
+ async play(){
+  const audio=this.audio;
+  if(!audio||!this.enabled||this.suspended||(!audio.paused&&!this.blocked&&!this.failed))return;
+  const token=++this.token;
+  try{
+   await audio.play();
+   if(this.audio!==audio){audio.pause();return;}
+   if(token!==this.token)return;
+   this.blocked=false;this.failed=false;this.onchange();
+  }catch(error){
+   if(this.audio!==audio||token!==this.token)return;
+   this.blocked=error?.name==='NotAllowedError';this.failed=!this.blocked;this.onchange();
+  }
+ }
+ pause(){this.token++;this.audio?.pause();this.onchange();}
+ setSuspended(suspended){this.suspended=!!suspended;if(this.suspended)this.pause();else void this.play();}
+ setEnabled(enabled){this.enabled=!!enabled;if(this.enabled)void this.play();else this.pause();this.onchange();}
+ setVolume(value){
+  if(!Number.isFinite(value))return;
+  this.volume=Math.max(0,Math.min(1,value));if(this.audio)this.audio.volume=this.volume;this.onchange();
+ }
+ stop(){
+  this.token++;this.suspended=true;this.blocked=false;this.failed=false;
+  const audio=this.audio;this.audio=null;
+  if(audio){audio.pause();audio.removeAttribute?.('src');audio.load?.();}
+  this.onchange();
+ }
+}
+
 const W=COLS*CELL,H=ROWS*CELL;
 function rr(c,x,y,w,h,r,fill,stroke){c.beginPath();c.roundRect(x,y,w,h,r);if(fill){c.fillStyle=fill;c.fill();}if(stroke){c.strokeStyle=stroke;c.stroke();}}
 function rand(i){let n=Math.sin(i*127.1+311.7)*43758.5453;return n-Math.floor(n);}
@@ -492,8 +560,9 @@ const btn=(action,label,ico='',cls='',attrs='')=>`<button data-action="${action}
  let project=createProject(),dirty=false,section='map',tool='select',grid=true,ranges=true,buildType=null,selectedUnit='ball',selectedPlaced=null,currentWave=0,currentStorySlide=0,game=null,paused=false,speed=1,hover=null,renderer,lastTime=0,hudTime=0,dragging=false,lastPaint='',modal=null,history=[],future=[];
 try{const raw=localStorage.getItem('chicken-project-v1');if(raw){const p=migrateProject(JSON.parse(raw));validateProject(p);project=p;}}catch{}
 tool=project.map.path.length<2?'path':'select';
-const simClock=new SimulationClock(),sfx=new CombatAudio();
+const simClock=new SimulationClock(),sfx=new CombatAudio(),bgm=new BackgroundMusic();
 sfx.onchange=()=>updateSoundControls();
+bgm.onchange=()=>updateMusicControls();
 const asset=u=>assetData[u.image];
 function toast(message){const el=$('#toast');el.textContent=t(message);el.classList.add('show');clearTimeout(toast.timer);toast.timer=setTimeout(()=>el.classList.remove('show'),2900);}
 function markDirty(){dirty=true;const s=$('.saved');if(s){s.classList.add('dirty');s.textContent=t('未保存');}}
@@ -509,7 +578,7 @@ function sidebar(){let content='';if(game){content=`<div class="section-label">$
 }
 function historyButtons(){return btn('undo','','undo','',`aria-label="${t('撤销')}" title="${t('撤销')}" ${history.length?'':'disabled'}`)+btn('redo','','redo','',`aria-label="${t('重做')}" title="${t('重做')}" ${future.length?'':'disabled'}`);}
 function center(){return `<main class="center"><div class="scene-header"><div><h2>${esc(name(project))}</h2><p>${game?t('本次试玩'):`${COLS} × ${ROWS} ${t('网格')} / ${t('塔防工坊')}`}</p></div><div class="scene-actions">${!game?historyButtons():''}${btn('grid','网格','grid',grid?'active':'')}${btn('ranges','范围','range',ranges?'active':'')}</div></div>${game?hud():''}<div class="map-frame ${game?.baseHitFx>0?'base-damaged':''}"><canvas id="mapCanvas" role="img" aria-label="${t('地图')}" tabindex="0"></canvas><div class="map-overlay"><span class="map-tag"><span class="dot"></span>${game?t('试玩'):t('编辑器')}</span><span class="map-tag">${esc(name(project))}</span></div><div id="base-alert" class="base-alert" role="status" aria-live="polite"></div><div id="coords" class="map-coords">${COLS} × ${ROWS}</div>${game?.finished?result():''}</div><div class="map-caption"><span>${game?t('试玩：先建造设施，再开始下一波。点击已建造设施可升级或出售。'):t(buildType?'选中后点击地图空地放置':tool==='path'?'已自动连接横向与纵向道路':tool==='rock'?'点击空地添加岩石，拖动可连续绘制。':tool==='erase'?'点击删除障碍物。':'绘制道路和障碍物，在角色面板编辑设施数值。')}</span>${buildType?btn('cancelBuild','取消选择','close','small subtle'):`<span>${game?t('空格：暂停 / 继续'):'Esc · Ctrl+S'}</span>`}</div>${game?`<div class="play-actions">${btn('restart','重新试玩','redo','')}${btn('editor','返回编辑','','')}</div>`:''}${game?`<div class="palette-heading"><h3>${t('建造设施')}</h3><small>${t('选中后点击地图空地建造')}</small></div><div class="palette">${project.towers.map((u,i)=>`<button data-build="${u.id}" class="unit-card ${buildType===u.id?'active':''}" aria-label="${esc(name(u))}"><img src="${asset(u)}" alt="${esc(name(u))}"><span class="key">${i+1}</span><div class="card-content"><strong>${esc(name(u))}</strong><div class="card-sub"><span>${icon('coin')} ${game?game.price(u.cost):u.cost}</span><span>${u.limit?t('上限')+' '+u.limit:u.range+' '+t('格')}</span></div></div></button>`).join('')}</div>`:project.map.path.length<2?`<div class="editor-guide"><div><h3>${t('从空白地图开始')}</h3><p>${t('先绘制一条道路，再开始试玩。')}</p></div>${btn('drawPath','绘制道路','path','')}</div>`:''}<div class="terrain-legend"><span><i style="background:#779365"></i>${t('可建造')}</span><span><i style="background:#c8b384"></i>${t('路径')}</span><span><i style="background:#9fa48c"></i>${t('障碍物')}</span></div></main>`;}
-function hud(){return `<div class="live-hud"><div class="hud-item">${icon('coin')}<b id="gold">${game.gold}</b></div><div class="hud-item health ${game.baseHitFx>0?'damaged':''}">${icon('heart')}<b id="lives">${game.lives}</b></div><div class="hud-item">${icon('waves')}<span id="waveCount">${Math.max(0,game.wave+1)} / ${project.waves.length}</span></div>${game.breakLeft>0&&!game.active&&!game.finished?`<div class="hud-item" title="${t('倒计时结束后自动开始；也可以直接点击开始下一波。')}">${icon('waves')}<span>${t('下一波')} <b id="waveTimer">${Math.ceil(game.breakLeft)}</b>${t('秒')}</span></div>`:''}<div class="hud-controls">${btn('nextWave',game.active?'战斗进行中':'开始下一波','play','primary',game.active||game.finished?'disabled':'')}${btn('pause',paused?'继续':'暂停',paused?'play':'pause','small')}<label class="speed-control"><span>${t('游戏速度')}</span><select data-speed aria-label="${t('游戏速度')}">${SPEEDS.map(v=>`<option value="${v}" ${speed===v?'selected':''}>${v}×</option>`).join('')}</select></label>${btn('sound',sfx.enabled?'音效：开':'音效：关','','small',`aria-pressed="${sfx.enabled}" data-audio-status="${sfx.status}" title="${t(audioStatus())}"`)}<input class="volume-control" type="range" min="0" max="100" value="${Math.round(sfx.volume*100)}" data-volume aria-label="${t('音效音量')}" title="${t('音效音量')}"></div></div>`;}
+function hud(){return `<div class="live-hud"><div class="hud-item">${icon('coin')}<b id="gold">${game.gold}</b></div><div class="hud-item health ${game.baseHitFx>0?'damaged':''}">${icon('heart')}<b id="lives">${game.lives}</b></div><div class="hud-item">${icon('waves')}<span id="waveCount">${Math.max(0,game.wave+1)} / ${project.waves.length}</span></div>${game.breakLeft>0&&!game.active&&!game.finished?`<div class="hud-item" title="${t('倒计时结束后自动开始；也可以直接点击开始下一波。')}">${icon('waves')}<span>${t('下一波')} <b id="waveTimer">${Math.ceil(game.breakLeft)}</b>${t('秒')}</span></div>`:''}<div class="hud-controls">${btn('nextWave',game.active?'战斗进行中':'开始下一波','play','primary',game.active||game.finished?'disabled':'')}${btn('pause',paused?'继续':'暂停',paused?'play':'pause','small')}<label class="speed-control"><span>${t('游戏速度')}</span><select data-speed aria-label="${t('游戏速度')}">${SPEEDS.map(v=>`<option value="${v}" ${speed===v?'selected':''}>${v}×</option>`).join('')}</select></label>${btn('sound',sfx.enabled?'音效：开':'音效：关','','small',`aria-pressed="${sfx.enabled}" data-audio-status="${sfx.status}" title="${t(audioStatus())}"`)}<input class="volume-control" type="range" min="0" max="100" value="${Math.round(sfx.volume*100)}" data-volume aria-label="${t('音效音量')}" title="${t('音效音量')}">${gameMusicHud()}</div></div>`;}
 function result(){return `<div class="result">${icon(game.won?'flag':'heart')}<h2>${t(game.won?'守住了！':'防线失守')}</h2><p>${t(game.won?'所有波次已完成。返回编辑器可以继续调整。':'调整火力、路线或初始金币后，再试一次。')}</p><div>${btn('restart','重新试玩','redo','primary')}${btn('editor','返回编辑','','subtle')}</div></div>`;}
 function requiredLabel(id){for(const u of project.towers){const r=u.routes.find(r=>r.id===id);if(r)return name(u)+' · '+name(r);}return id;}
 const statLabels={damage:['伤害增量',1],attackSpeed:['攻速增量',.1],range:['范围增量',.1],splash:['溅射增量',.1],burn:['灼烧伤害',1],slow:['减速比例',.05],freeze:['冻结时长',.1],bounces:['弹射增量',1],pierce:['穿透护甲',1],soldierCount:['士兵增量',1],income:['收入增量',1],blueprints:['蓝图增量',1],rarity:['稀有率增量',.05]};
@@ -558,6 +627,46 @@ function statusbar(){const editingStory=!game&&section==='story';return `<footer
 function draw(){renderer?.draw(project,{grid,ranges,hover,buildType,selectedPlaced,tool,game});}
 function save(){try{validateProject(project);localStorage.setItem('chicken-project-v1',JSON.stringify(project));dirty=false;render();toast('项目已保存到此浏览器');}catch(e){toast(e.name==='QuotaExceededError'?'保存失败，请导出项目备份':e.message);}}
 function exportProject(){try{validateProject(project);const blob=new Blob([JSON.stringify(project,null,2)],{type:'application/json'}),url=URL.createObjectURL(blob),a=document.createElement('a');a.href=url;a.download='chicken-frontier.json';a.click();setTimeout(()=>URL.revokeObjectURL(url),1000);toast('项目已导出');}catch(e){toast(e.message);}}
+function gameMusicSettings(){
+ const config=project.gameMusic;
+ return `<div class="inspector-section"><h3>${t('游戏背景音乐')}</h3>
+  <p class="tiny-note">${t('进入游戏后循环播放，波次之间也会继续。暂停或离开游戏时停止播放，继续游戏时恢复。')}</p>
+  <p class="tiny-note">${t(config.audio?'已添加音乐':'无音乐')}</p>
+  <div class="story-buttons">${btn('gameMusicUpload','选择游戏音乐','upload','small')}${btn('gameMusicUseIntro','使用开场音乐','','small',project.story.music?'':'disabled')}${config.audio?btn('gameMusicRemove','移除游戏音乐','','small'):''}</div>
+  <label class="field wide"><span>${t('背景音乐音量')} <output data-music-default-volume>${Math.round(config.volume*100)}%</output></span><input type="range" min="0" max="1" step=".05" value="${config.volume}" data-bind="gameMusic.volume" aria-label="${t('背景音乐音量')}"></label>
+  <p class="tiny-note">${t('支持 MP3、WAV、OGG、M4A，单个文件最大 20 MB。与序幕素材共用 50 MB 总额度。')}</p>
+  <p class="tiny-note" data-project-media-usage>${t('序幕与游戏素材已用')}：${(projectMediaSize(project)/MB).toFixed(2)} / 50 MB</p>
+ </div>`;
+}
+function musicButtonText(){
+ return bgm.failed?'重试背景音乐':bgm.blocked?'播放背景音乐':bgm.enabled?'背景音乐：开':'背景音乐：关';
+}
+function gameMusicHud(){
+ if(!project.gameMusic?.audio)return '';
+ return btn('music',musicButtonText(),'','small',`aria-pressed="${bgm.enabled}"`)
+  +`<input class="volume-control" type="range" min="0" max="100" value="${Math.round(bgm.volume*100)}" data-music-volume aria-label="${t('背景音乐音量')}" title="${t('背景音乐音量')}">`;
+}
+function updateMusicControls(){
+ const button=document.querySelector('[data-action=music]');
+ if(button){button.innerHTML='<span>'+t(musicButtonText())+'</span>';button.setAttribute('aria-pressed',String(bgm.enabled));}
+}
+function syncGameMusic(){bgm.setSuspended(!game||paused||!!storyRun||document.hidden);}
+function chooseGameMusic(){
+ const owner=project,config=owner.gameMusic,input=document.createElement('input');
+ input.type='file';input.accept='.mp3,.wav,.ogg,.m4a,audio/mpeg,audio/wav,audio/ogg,audio/mp4';
+ input.addEventListener('change',async()=>{
+  const file=input.files[0];if(!file)return;
+  if(file.size>MAX_STORY_FILE){toast('游戏音乐不能超过 20 MB');return;}
+  try{
+   const data=(await fileData(file)).replace(/^data:audio\/(?:x-wav|wave);/,'data:audio/wav;').replace(/^data:audio\/x-m4a;/,'data:audio/mp4;');
+   if(!STORY_MUSIC.test(data))throw Error('无法读取背景音乐，请使用 MP3、WAV、OGG 或 M4A');
+   if(game||project!==owner||project.gameMusic!==config)return;
+   if(!projectMediaFits(project,config.audio,data)){toast('序幕和游戏素材合计不能超过 50 MB');return;}
+   edit(()=>config.audio=data);render();toast('游戏音乐已更新');
+  }catch{toast('无法读取背景音乐，请使用 MP3、WAV、OGG 或 M4A');}
+ },{once:true});
+ input.click();
+}
  function storyList(){
   const slides=project.story.slides;
   return `<div class="section-label">${t('开场故事')}</div>
@@ -599,7 +708,7 @@ function exportProject(){try{validateProject(project);const blob=new Blob([JSON.
     <p class="tiny-note">${t('图片支持 PNG、JPG、WebP；音乐支持 MP3、WAV、OGG、M4A。单个文件限 20 MB。')}</p>
     <p class="tiny-note" data-story-usage>${t('序幕素材已用')}：${(storyMediaSize(project.story)/MB).toFixed(2)} / 50 MB</p>
     <p class="tiny-note">${t('大量素材请用「导出」保存备份；浏览器本地保存空间有限。')}</p>
-   </div>`;
+   </div>${gameMusicSettings()}`;
  }
  function storySlides(story){
   return story.slides.filter(slide=>slide.title.trim()||slide.text.trim()||slide.image);
@@ -674,7 +783,7 @@ function exportProject(){try{validateProject(project);const blob=new Blob([JSON.
     if(!isImage)data=data.replace(/^data:audio\/(?:x-wav|wave);/,'data:audio/wav;').replace(/^data:audio\/x-m4a;/,'data:audio/mp4;');
     if(!pattern.test(data))throw Error('无法读取序幕媒体');
     if(game||project.story!==story||isImage&&!story.slides.includes(target))return;
-    if(!storyMediaFits(story,target[key],data)){toast('序幕媒体总大小超出限制');return;}
+    if(!projectMediaFits(project,target[key],data)){toast('序幕和游戏素材合计不能超过 50 MB');return;}
     edit(()=>target[key]=data);
     render();
    }catch{toast('无法读取序幕媒体');}
@@ -715,14 +824,14 @@ function exportProject(){try{validateProject(project);const blob=new Blob([JSON.
   storyRun=null;
   run.music?.pause();
   if(start&&run.onFinish){run.onFinish();return;}
-  render();
+  syncGameMusic();render();
   $(`[data-action=${run.returnAction}]`)?.focus();
  }
  function openStory(onFinish,returnAction='storyPreview'){
   const slides=storySlides(project.story);
   if(!slides.length){onFinish?.();return;}
   if(storyRun)return;
-  sfx.stop();
+  sfx.stop();bgm.setSuspended(true);
   const music=project.story.music?new Audio(project.story.music):null;
   if(music){music.loop=true;music.volume=sfx.volume;}
   const run={slides,index:0,preview:!onFinish,onFinish,music,returnAction};
@@ -750,6 +859,7 @@ function exportProject(){try{validateProject(project);const blob=new Blob([JSON.
    const nextGame=new Game(project);
    openStory(()=>{
     game=nextGame;paused=false;speed=1;simClock.reset();lastTime=0;sfx.stop();void sfx.unlock();
+    bgm.start(project.gameMusic);syncGameMusic();
     buildType=null;selectedPlaced=null;hover=null;render();
     document.querySelector('[data-action=nextWave]')?.focus();
    },game?'restart':'play');
@@ -762,9 +872,9 @@ function action(a){
  if(a==='language'){setLang(lang==='zh'?'en':'zh');render();return;}
  if(a==='offline'){const a=document.createElement('a');a.href=location.href;a.download='Chicken-Frontier.html';a.click();return;}if(a==='save'){save();return;}if(a==='export'){exportProject();return;}if(a==='import'){$('#importFile').click();return;}if(a==='background'){$('#bgFile').click();return;}
  if(a==='help'){modal={type:'help'};showModal();return;}if(a==='closeModal'){closeModal();return;}if(a==='confirmModal'){const f=modal?.confirm;closeModal();f?.();return;}
- if(a==='play'){if(!game)startPlay();return;}if(a==='restart'){startPlay();return;}if(a==='editor'){sfx.stop();simClock.reset();game=null;paused=false;buildType=null;selectedPlaced=null;render();return;}
+ if(a==='play'){if(!game)startPlay();return;}if(a==='restart'){startPlay();return;}if(a==='editor'){bgm.stop();sfx.stop();simClock.reset();game=null;paused=false;buildType=null;selectedPlaced=null;render();return;}
  if(a==='grid'){grid=!grid;render();return;}if(a==='ranges'){ranges=!ranges;render();return;}if(a==='cancelBuild'){buildType=null;tool='select';render();return;}
- if(a==='pause'&&game){paused=!paused;if(paused)sfx.stop();render();return;}if(a==='sound'){sfx.setEnabled(!sfx.enabled);if(sfx.enabled)void sfx.unlock();updateSoundControls();return;}if(a==='nextWave'&&game){void sfx.unlock();game.startWave();render();return;}
+ if(a==='pause'&&game){paused=!paused;if(paused)sfx.stop();syncGameMusic();render();return;}if(a==='sound'){sfx.setEnabled(!sfx.enabled);if(sfx.enabled)void sfx.unlock();updateSoundControls();return;}if(a==='nextWave'&&game){void sfx.unlock();game.startWave();render();return;}
  if(a==='recruit'&&game){
   const result=game.recruit(selectedPlaced);
   if(result.error)toast(result.error);
@@ -772,7 +882,16 @@ function action(a){
   return;
  }
  if(a==='sell'&&game){game.sell(selectedPlaced);selectedPlaced=null;render();toast('已出售');return;}
+ if(a==='music'&&game){if(bgm.blocked||bgm.failed)void bgm.play();else bgm.setEnabled(!bgm.enabled);return;}
  if(game)return;
+ if(a==='gameMusicUpload'){chooseGameMusic();return;}
+ if(a==='gameMusicRemove'){edit(()=>project.gameMusic.audio=null);render();return;}
+ if(a==='gameMusicUseIntro'){
+  const audio=project.story.music;
+  if(!audio)return;
+  if(!projectMediaFits(project,project.gameMusic.audio,audio)){toast('序幕和游戏素材合计不能超过 50 MB');return;}
+  edit(()=>project.gameMusic.audio=audio);render();return;
+ }
  if(a.startsWith('story')){storyAction(a);return;}
  if(a==='undo'&&history.length){future.push(clone(project));project=history.pop();markDirty();render();return;}if(a==='redo'&&future.length){history.push(clone(project));project=future.pop();markDirty();render();return;}
  if(a==='defaultBg'){edit(()=>project.background=null);render();return;}
@@ -788,7 +907,7 @@ function action(a){
  if(a.startsWith('removeTier:')){const [,ri,ai]=a.split(':'),u=getUnit(chosen()?.type);if(u.routes[+ri].tiers.length>1)edit(()=>u.routes[+ri].tiers.splice(+ai,1));render();}
 }
 root.addEventListener('click',e=>{const b=e.target.closest('button');if(!b||b.disabled)return;if(storyRun){storyPlaybackAction(b);return;}if(b.dataset.action){action(b.dataset.action);return;}if(b.dataset.section){section=b.dataset.section;selectedPlaced=null;buildType=null;tool='select';render();return;}if(b.dataset.tool){tool=b.dataset.tool;buildType=null;selectedPlaced=null;render();return;}if(b.dataset.unit){selectedUnit=b.dataset.unit;selectedPlaced=null;buildType=null;render();return;}if(b.dataset.storySlide!==undefined){currentStorySlide=Number(b.dataset.storySlide);render();return;}if(b.dataset.wave!==undefined){currentWave=+b.dataset.wave;render();return;}if(b.dataset.build&&game){buildType=buildType===b.dataset.build?null:b.dataset.build;if(buildType)selectedUnit=buildType;selectedPlaced=null;tool='select';if(!game)section='map';render();return;}if(b.dataset.upgrade){const r=game.upgrade(selectedPlaced,b.dataset.upgrade);if(r.error)toast(r.error);else{render();toast('升级成功');}}});
-root.addEventListener('change',e=>{const input=e.target;if(input.hasAttribute('data-speed')&&game){const value=Number(input.value);if(SPEEDS.includes(value))speed=value;return;}if(input.hasAttribute('data-volume')){sfx.setVolume(Number(input.value)/100);return;}if(!input.dataset.bind||game)return;const keys=input.dataset.bind.split('.').filter(Boolean),key=keys.pop();let obj=project;for(const k of keys)obj=obj[k];let v=input.value;if(input.type==='checkbox'){v=input.checked;}else if(input.type==='number'){v=Number(v);if(!Number.isFinite(v)){render();return;}v=Math.max(Number(input.min),Math.min(Number(input.max),v));if(input.step==='1')v=Math.round(v);}else if(input.tagName!=='SELECT')v=input.dataset.bind.startsWith('story.')?v.trim():v.trim()||obj[key];if(v===obj[key])return;const old=obj[key];record();obj[key]=v;try{validateProject(project);}catch(err){obj[key]=old;history.pop();toast(err.message);render();return;}markDirty();input.value=v;if(renderer)renderer.needsBuild=true;
+root.addEventListener('change',e=>{const input=e.target;if(input.hasAttribute('data-speed')&&game){const value=Number(input.value);if(SPEEDS.includes(value))speed=value;return;}if(input.hasAttribute('data-volume')){sfx.setVolume(Number(input.value)/100);return;}if(input.hasAttribute('data-music-volume')){bgm.setVolume(Number(input.value)/100);return;}if(!input.dataset.bind||game)return;const keys=input.dataset.bind.split('.').filter(Boolean),key=keys.pop();let obj=project;for(const k of keys)obj=obj[k];let v=input.value;if(input.type==='checkbox'){v=input.checked;}else if(input.type==='number'||input.type==='range'){v=Number(v);if(!Number.isFinite(v)){render();return;}v=Math.max(Number(input.min),Math.min(Number(input.max),v));if(input.step==='1')v=Math.round(v);}else if(input.tagName!=='SELECT')v=input.dataset.bind.startsWith('story.')?v.trim():v.trim()||obj[key];if(v===obj[key])return;const old=obj[key];record();obj[key]=v;try{validateProject(project);}catch(err){obj[key]=old;history.pop();toast(err.message);render();return;}markDirty();input.value=v;if(renderer)renderer.needsBuild=true;
  if(input.dataset.bind.startsWith('story.')){
   const slide=project.story.slides[currentStorySlide];
   const label=document.querySelector('[data-story-slide="'+currentStorySlide+'"] span');
@@ -811,15 +930,23 @@ function place(x,y){
  else if(tool==='erase'){const rocks=project.map.obstacles.filter(q=>q[0]!==x||q[1]!==y);if(rocks.length!==project.map.obstacles.length){edit(()=>project.map.obstacles=rocks);renderer.needsBuild=true;draw();}}
 }
 function wireCanvas(){const canvas=$('#mapCanvas');canvas.addEventListener('pointermove',e=>{hover=mapPoint(e);$('#coords').textContent=`${hover[0]+1}, ${hover[1]+1}`;if(dragging&&!game&&['rock','erase'].includes(tool)&&hover.join(',')!==lastPaint){lastPaint=hover.join(',');place(...hover);}});canvas.addEventListener('pointerleave',()=>{hover=null;dragging=false;});canvas.addEventListener('pointerdown',e=>{if(e.button!==0)return;e.preventDefault();hover=mapPoint(e);dragging=true;lastPaint=hover.join(',');place(...hover);});canvas.addEventListener('pointerup',()=>{dragging=false;if(!game&&['rock','erase'].includes(tool))render();});}
-$('#importFile').addEventListener('change',async e=>{const file=e.target.files[0];e.target.value='';if(!file)return;if(file.size>MAX_PROJECT_IMPORT){toast('项目文件不能超过 80 MB');return;}let p;try{p=migrateProject(JSON.parse(await file.text()));validateProject(p);}catch(error){toast(error instanceof SyntaxError?'请选择有效的 JSON 项目文件':error.message);return;}ask('导入会替换当前项目。',()=>{edit(()=>project=p);game=null;currentWave=0;currentStorySlide=0;selectedUnit=project.towers[0].id;selectedPlaced=null;buildType=null;render();toast('项目已导入');});});
+$('#importFile').addEventListener('change',async e=>{const file=e.target.files[0];e.target.value='';if(!file)return;if(file.size>MAX_PROJECT_IMPORT){toast('项目文件不能超过 80 MB');return;}let p;try{p=migrateProject(JSON.parse(await file.text()));validateProject(p);}catch(error){toast(error instanceof SyntaxError?'请选择有效的 JSON 项目文件':error.message);return;}ask('导入会替换当前项目。',()=>{bgm.stop();edit(()=>project=p);game=null;currentWave=0;currentStorySlide=0;selectedUnit=project.towers[0].id;selectedPlaced=null;buildType=null;render();toast('项目已导入');});});
 $('#bgFile').addEventListener('change',async e=>{const file=e.target.files[0];e.target.value='';if(!file)return;if(file.size>5*1024*1024){toast('图片过大，请选择 5 MB 以内的图片');return;}if(!['image/png','image/jpeg','image/webp'].includes(file.type)){toast('背景图片无效');return;}try{const data=await new Promise((res,rej)=>{const reader=new FileReader();reader.onload=()=>res(reader.result);reader.onerror=rej;reader.readAsDataURL(file);});const img=new Image();await new Promise((res,rej)=>{img.onload=res;img.onerror=rej;img.src=data;});edit(()=>project.background=data);render();toast('背景已更新');}catch{toast('无法读取图片');}});
 document.addEventListener('keydown',e=>{if(storyRun){if(e.key==='Escape'){e.preventDefault();closeStory();}return;}if(e.key==='Escape'){if(modal)closeModal();else{buildType=null;selectedPlaced=null;tool='select';render();}return;}if(e.ctrlKey&&e.key.toLowerCase()==='s'){e.preventDefault();save();return;}if(['INPUT','SELECT','TEXTAREA'].includes(e.target.tagName)||modal)return;if((e.ctrlKey||e.metaKey)&&e.key.toLowerCase()==='z'){e.preventDefault();action(e.shiftKey?'redo':'undo');return;}if(e.code==='Space'&&game){e.preventDefault();action('pause');return;}if(game&&/^[1-4]$/.test(e.key)){const u=project.towers[Number(e.key)-1];buildType=u.id;selectedUnit=u.id;selectedPlaced=null;render();return;}if(!game&&section!=='story'){const k={v:'select',p:'path',b:'rock',e:'erase'}[e.key.toLowerCase()];if(k){tool=k;buildType=null;render();}}});
 window.addEventListener('beforeunload',e=>{if(dirty){e.preventDefault();e.returnValue='';}});
 function audioStatus(){return sfx.status==='ready'?'音效已就绪':sfx.status==='loading'?'音效加载中':sfx.status==='failed'?'音效加载失败，点击音效开关可重试':sfx.status==='unsupported'?'当前浏览器不支持音效':'开始试玩后启用音效';}
 function updateSoundControls(){const button=document.querySelector('[data-action=sound]');if(button){button.innerHTML='<span>'+t(sfx.enabled?'音效：开':'音效：关')+'</span>';button.setAttribute('aria-pressed',String(sfx.enabled));button.title=t(audioStatus());button.dataset.audioStatus=sfx.status;}}
 function baseDamageFeedback(events){const attacks=events.filter(e=>e.type==='base-hit');if(!attacks.length)return;for(const el of [document.querySelector('.map-frame'),document.querySelector('.health')])if(el){const css=el.classList.contains('map-frame')?'base-damaged':'damaged';el.classList.remove(css);void el.offsetWidth;el.classList.add(css);}const alert=document.querySelector('#base-alert');if(alert){alert.textContent=t('主堡遭到攻击')+' −'+attacks.reduce((sum,e)=>sum+e.damage,0);alert.classList.remove('show');void alert.offsetWidth;alert.classList.add('show');}}
-root.addEventListener('input',e=>{if(e.target.hasAttribute('data-volume'))sfx.setVolume(Number(e.target.value)/100);});
-document.addEventListener('visibilitychange',()=>{lastTime=0;sfx.stop();});
+root.addEventListener('input',e=>{
+ if(e.target.hasAttribute('data-volume'))sfx.setVolume(Number(e.target.value)/100);
+ if(e.target.hasAttribute('data-music-volume'))bgm.setVolume(Number(e.target.value)/100);
+ if(e.target.dataset.bind==='gameMusic.volume'){
+  const output=document.querySelector('[data-music-default-volume]');if(output)output.textContent=Math.round(Number(e.target.value)*100)+'%';
+ }
+});
+document.addEventListener('visibilitychange',()=>{lastTime=0;sfx.stop();syncGameMusic();});
+window.addEventListener('pagehide',()=>bgm.stop());
+window.addEventListener('pageshow',event=>{if(event.persisted&&game){bgm.start(project.gameMusic);syncGameMusic();}});
 function frame(now){if(storyRun){lastTime=0;requestAnimationFrame(frame);return;}let dt=lastTime?Math.min(.1,(now-lastTime)/1000):0;lastTime=now;if(game){const prev=game.active,finished=game.finished;simClock.advance(game,dt,speed,paused);if(!paused)game.updatePresentation(dt);const feedback=game.takeFeedback();if(!paused)sfx.consume(feedback);if(prev!==game.active||finished!==game.finished){render();if(game.events.includes('波次完成'))toast('波次完成');}baseDamageFeedback(feedback);game.events=[];}if(now-hudTime>200&&game){hudTime=now;for(const [id,v]of Object.entries({gold:Math.floor(game.gold),lives:game.lives,kills:game.kills,bpCount:game.blueprints.length,waveTimer:Math.ceil(game.breakLeft),enemiesLeft:game.enemies.length+game.queue.length})){const el=$('#'+id);if(el)el.textContent=v;}
   const recruitButton=$('[data-action=recruit]');
   if(recruitButton){
